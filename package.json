@@ -1,0 +1,38 @@
+{
+  "name": "fleet-management-backend",
+  "version": "1.0.0",
+  "description": "Fleet Management System - REST API (Express + MongoDB)",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "dev": "node --watch server.js",
+    "start": "node server.js",
+    "seed": "node scripts/seed.js",
+    "seed:demo": "node scripts/seed.js --demo",
+    "test:auth": "node scripts/smokeTest.js",
+    "test:rbac": "node scripts/rbacTest.js",
+    "rbac:clear": "node scripts/clearRolePermissions.js",
+    "notifications:clean": "node scripts/cleanOrphanNotifications.js",
+    "test:workflow": "node scripts/workflowTest.js",
+    "test": "node scripts/smokeTest.js && node scripts/rbacTest.js && node scripts/workflowTest.js",
+    "seed:reset": "node scripts/seedReset.js",
+    "seed:permissions": "node scripts/seedPermissions.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "express-rate-limit": "^8.7.5",
+    "express-validator": "^7.3.2",
+    "helmet": "^8.3.0",
+    "jsonwebtoken": "^9.0.3",
+    "mongoose": "^9.12.2",
+    "morgan": "^1.12.1",
+    "multer": "^2.5.0",
+    "socket.io": "^4.8.4"
+  }
+}

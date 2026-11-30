@@ -1,0 +1,13 @@
+node_modules/
+.env
+*.log
+.DS_Store
+.vscode/*
+!.vscode/extensions.json
+
+# uploaded files (served from disk, never committed)
+uploads/*
+!uploads/.gitkeep
+
+# private uploads (expense receipts, vehicle/driver attachments)
+storage/
