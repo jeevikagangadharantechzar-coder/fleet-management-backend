@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { auditTrail } from '../middleware/auditTrail.js';
-import { uploadReceipt } from '../middleware/upload.js';
-import { submitExpense } from '../services/expense.service.js';
+import { uploadOdometerPhoto, uploadReceipt } from '../middleware/upload.js';
+import { forViewer, submitExpense } from '../services/expense.service.js';
 import { protect } from '../middleware/auth.js';
 import { requirePermission, requireAnyPermission } from '../middleware/permission.js';
 import { validate } from '../middleware/validate.js';
@@ -39,6 +39,7 @@ router.patch(
   '/:id/start',
   auditTrail('trip.start', 'trip'),
   requirePermission('trips.start'),
+  uploadOdometerPhoto, // multipart: startingOdometer, lat/lng/accuracy, "photo"
   tripValidator.validateStartTrip,
   validate,
   tripController.driverStartTrip
@@ -62,6 +63,7 @@ router.patch(
   '/:id/complete',
   auditTrail('trip.complete', 'trip'),
   requirePermission('trips.complete'),
+  uploadOdometerPhoto, // multipart: endingOdometer, lat/lng/accuracy, "photo"
   tripValidator.validateCompleteTrip,
   validate,
   tripController.driverCompleteTrip
@@ -127,10 +129,16 @@ router.get(
   tripController.getTripAuditHistory
 );
 
+router.get(
+  '/:id/odometer-photo/:which',
+  requireAnyPermission('trips.view', 'trips.viewAll', 'trips.viewOwn'),
+  tripController.getOdometerPhoto
+);
+
 // Trip expenses live in the Expense module (receipts, accountant review).
 router.post('/:id/expenses', requirePermission('expenses.submit'), uploadReceipt, async (req, res) => {
   const e = await submitExpense(req.user, { ...req.body, category: req.body.category || req.body.expenseType, trip: req.params.id }, req.uploadedFiles);
-  res.status(201).json({ success: true, message: 'Expense submitted for review', data: e });
+  res.status(201).json({ success: true, message: 'Expense submitted for review', data: forViewer(req.user, e) });
 });
 
 router.put(

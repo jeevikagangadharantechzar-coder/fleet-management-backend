@@ -16,7 +16,8 @@
     "test:workflow": "node scripts/workflowTest.js",
     "test": "node scripts/smokeTest.js && node scripts/rbacTest.js && node scripts/workflowTest.js",
     "seed:reset": "node scripts/seedReset.js",
-    "seed:permissions": "node scripts/seedPermissions.js"
+    "seed:permissions": "node scripts/seedPermissions.js",
+    "docs:postman": "node scripts/buildPostmanCollection.js"
   },
   "engines": {
     "node": ">=20"

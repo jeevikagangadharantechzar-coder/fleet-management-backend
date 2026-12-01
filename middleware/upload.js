@@ -15,7 +15,9 @@ import AppError from '../utils/AppError.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const RECEIPT_DIR = path.join(__dirname, '..', 'storage', 'receipts');
 export const ATTACHMENT_DIR = path.join(__dirname, '..', 'storage', 'attachments');
+export const ODOMETER_DIR = path.join(__dirname, '..', 'storage', 'odometer');
 fs.mkdirSync(RECEIPT_DIR, { recursive: true });
+fs.mkdirSync(ODOMETER_DIR, { recursive: true });
 fs.mkdirSync(ATTACHMENT_DIR, { recursive: true });
 
 const IMAGES = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' };
@@ -66,9 +68,25 @@ function makeUpload({ dir, types, fields, maxMb, typeError }) {
         return next(new AppError(err.message || 'Upload failed.', 400));
       }
       req.uploadedFiles = files;
-      return next();
+      // Content fingerprint of each file (spots the same receipt uploaded twice)
+      Promise.all(files.map(async (f) => (f.sha256 = await hashFile(f.path))))
+        .then(() => next())
+        .catch((hashErr) => {
+          removeFiles(dir, files.map((f) => f.filename));
+          next(hashErr);
+        });
     });
   };
+}
+
+export function hashFile(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    fs.createReadStream(filePath)
+      .on('error', reject)
+      .on('data', (chunk) => hash.update(chunk))
+      .on('end', () => resolve(hash.digest('hex')));
+  });
 }
 
 // Expense receipts: "receipt" (single, original API) and/or "receipts" (several)
@@ -87,6 +105,15 @@ export const uploadDocuments = makeUpload({
   fields: ['files'],
   maxMb: MAX_DOCUMENT_MB,
   typeError: 'allowed files are images (JPG, PNG, WEBP, GIF), PDF, Word, Excel, CSV and text.',
+});
+
+// Odometer photo for trip start / complete: one image in field "photo"
+export const uploadOdometerPhoto = makeUpload({
+  dir: ODOMETER_DIR,
+  types: IMAGES,
+  fields: ['photo'],
+  maxMb: 10,
+  typeError: 'the odometer photo must be a JPG, PNG or WEBP image.',
 });
 
 export function removeFile(fileName, dir = RECEIPT_DIR) {

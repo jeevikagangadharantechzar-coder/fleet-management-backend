@@ -23,6 +23,7 @@ const fields = (optional) => {
     body('capacity').optional().isInt({ min: 1, max: 200 }).withMessage('Seating capacity must be 1-200').toInt(),
     body('cargoCapacityKg').optional().isFloat({ min: 0 }).withMessage('Cargo capacity cannot be negative').toFloat(),
     body('currentOdometer').optional().isFloat({ min: 0 }).withMessage('Odometer cannot be negative').toFloat(),
+    body('fuelEfficiencyKmpl').optional({ values: 'falsy' }).isFloat({ min: 0, max: 100 }).withMessage('Mileage must be between 0 and 100 km/L').toFloat(),
     body('nextServiceKm').optional({ values: 'null' }).isFloat({ min: 0 }).withMessage('Next service km cannot be negative').toFloat(),
     body('documents').optional().isArray().withMessage('documents must be a list'),
   ];

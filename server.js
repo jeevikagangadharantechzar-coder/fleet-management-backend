@@ -5,6 +5,7 @@ import { connectDB, disconnectDB } from './config/db.js';
 import { bootstrapRbac } from './services/role.service.js';
 import { startAlertJobs } from './services/alerts.service.js';
 import { migrateLegacyReceipts } from './services/expense.service.js';
+import { backfillPlaceNames } from './services/places.service.js';
 import { initRealtime } from './realtime/socket.js';
 
 async function start() {
@@ -13,6 +14,8 @@ async function start() {
   await bootstrapRbac();
   // Older expenses had one `receipt`; move it into the multi-file `attachments` list.
   await migrateLegacyReceipts().catch((err) => console.error('Receipt migration failed:', err.message));
+  // Background: place names for GPS points saved before they existed (doesn't delay start-up)
+  backfillPlaceNames().catch((err) => console.error('Place-name backfill failed:', err.message));
   // Licence / document expiry alerts (every 6 h)
   startAlertJobs();
 

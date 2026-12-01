@@ -11,6 +11,9 @@ import { createNotification, notifyPermission } from './notification.service.js'
 import { RECEIPT_DIR, removeFiles } from '../middleware/upload.js';
 import { userCan } from '../middleware/permission.js';
 import { dateRange } from '../utils/dateRange.js';
+import { parseGeo } from '../utils/geo.js';
+import { flagSummary, refreshTripFlagsSafe } from './fraud.service.js';
+import { nameExpensePlace } from './places.service.js';
 
 /*
  * Expenses: drivers submit against their own trips (with a receipt), the
@@ -21,6 +24,23 @@ import { dateRange } from '../utils/dateRange.js';
 const OPEN_TRIP_STATES = ['Accepted', 'In Progress', 'Paused', 'Completed'];
 
 const canSeeAll = (user) => userCan(user, 'expenses.view');
+
+/*
+ * Red flags and the submit location are for finance / reviewers only: a driver who
+ * could read "Fuel 2× above normal" would learn exactly how to stay under the checks.
+ * Takes a document or a plain object; returns a plain, client-safe object.
+ */
+export function forViewer(actor, e) {
+  if (!e) return e;
+  const out = typeof e.toJSON === 'function' ? e.toJSON() : e;
+  if (!canSeeAll(actor) && !userCan(actor, 'expenses.review')) {
+    delete out.flags;
+    delete out.flagCount;
+    delete out.flagsCheckedAt;
+    delete out.geo;
+  }
+  return out;
+}
 
 async function driverOf(user) {
   return Driver.findOne({ user: user._id }).select('_id').lean();
@@ -38,23 +58,48 @@ async function checkFileSizes(files) {
 
 const hasReceipt = (e) => (e.attachments?.length || 0) > 0;
 
-async function validateBody(data) {
+/*
+ * Checks the fields and works out the amount in the company currency.
+ * `data.currency` may be any currency that has a rate in Settings → Exchange rates;
+ * the bill's own amount, currency and the rate used are kept on the expense.
+ * `existing` (resubmit): unchanged amount / currency keep the rate they were recorded with.
+ */
+async function validateBody(data, existing = null) {
   const settings = await getSettings();
+  const company = settings.company.currency;
   const category = settings.expenseCategories.find((c) => c.toLowerCase() === String(data.category || '').trim().toLowerCase());
   if (!category) throw new AppError(`Choose a category from: ${settings.expenseCategories.join(', ')}.`, 400);
-  const amount = Number(data.amount);
-  if (!Number.isFinite(amount) || amount <= 0) throw new AppError('Amount must be a positive number.', 400);
+
+  const billCurrency = String(data.currency || existing?.originalCurrency || company).trim().toUpperCase();
+  const billAmount = Number(data.amount ?? existing?.originalAmount ?? existing?.amount);
+  if (!Number.isFinite(billAmount) || billAmount <= 0) throw new AppError('Amount must be a positive number.', 400);
+
+  let rate = 1;
+  if (billCurrency !== company) {
+    const unchanged = existing && existing.originalCurrency === billCurrency && existing.exchangeRate > 0;
+    rate = unchanged ? existing.exchangeRate : settings.exchangeRates.find((r) => r.currency === billCurrency)?.rate;
+    if (!rate) {
+      const allowed = [company, ...settings.exchangeRates.map((r) => r.currency)].join(', ');
+      throw new AppError(`Expenses can't be recorded in ${billCurrency} yet – ask an admin to add its exchange rate. Allowed: ${allowed}.`, 400);
+    }
+  }
+  const amount = Math.round(billAmount * rate * 100) / 100;
+
   const expenseDate = data.expenseDate ? new Date(data.expenseDate) : new Date();
   if (Number.isNaN(expenseDate.getTime())) throw new AppError('Invalid expense date.', 400);
   if (expenseDate > new Date(Date.now() + 60 * 1000)) throw new AppError('Expense date cannot be in the future.', 400);
   return {
     category,
-    amount: Math.round(amount * 100) / 100,
+    amount,
     expenseDate,
     description: data.description?.trim() || '',
     fuelLitres: data.fuelLitres ? Number(data.fuelLitres) : undefined,
     isHighValue: amount > settings.expenses.highValueThreshold,
-    currency: settings.company.currency,
+    currency: company,
+    // undefined clears them when an expense is corrected back to the company currency
+    originalAmount: billCurrency !== company ? Math.round(billAmount * 100) / 100 : undefined,
+    originalCurrency: billCurrency !== company ? billCurrency : undefined,
+    exchangeRate: billCurrency !== company ? rate : undefined,
   };
 }
 
@@ -76,8 +121,11 @@ export async function submitExpense(actor, data, files = []) {
     if (!OPEN_TRIP_STATES.includes(trip.status)) {
       throw new AppError(`Expenses can't be added to a ${trip.status.toLowerCase()} trip.`, 400);
     }
+    const geo = parseGeo(data);
+    const { fraudChecks } = await getSettings();
+    if (fraudChecks.requireLocation && !geo) throw new AppError('Turn on location on your phone and allow this app to use it, then submit again.', 400);
 
-    const expense = await Expense.create({
+    let expense = await Expense.create({
       ...body,
       expenseNumber: await nextCode('EX'),
       trip: trip._id,
@@ -85,15 +133,19 @@ export async function submitExpense(actor, data, files = []) {
       driver: trip.driver,
       submittedBy: actor._id,
       attachments: toAttachments(files, actor._id),
+      geo,
       status: EXPENSE_STATUS.PENDING,
       history: [{ action: 'submitted', by: actor._id }],
     });
+    await refreshTripFlagsSafe(trip._id);
+    if (geo) nameExpensePlace(expense._id);
+    expense = (await Expense.findById(expense._id)) || expense;
 
     await notifyPermission(
       'expenses.review',
       {
         title: 'New Expense To Review',
-        message: `${expense.expenseNumber}: ${body.category} ${body.currency} ${body.amount} on trip ${trip.tripNumber}${files.length ? '' : ' (no receipt yet)'}.`,
+        message: `${expense.expenseNumber}: ${body.category} ${body.currency} ${body.amount}${body.originalCurrency ? ` (${body.originalCurrency} ${body.originalAmount})` : ''} on trip ${trip.tripNumber}${files.length ? '' : ' (no receipt yet)'}.${flagSummary(expense)}`,
         type: 'expense_submitted',
         entityType: 'expense',
         entityId: expense._id,
@@ -133,17 +185,20 @@ export async function resubmitExpense(actor, id, data, files = []) {
     if (e.attachments.length + files.length > MAX_ATTACHMENTS) {
       throw new AppError(`An expense can hold at most ${MAX_ATTACHMENTS} files (it has ${e.attachments.length}).`, 400);
     }
-    const body = await validateBody({ ...e.toObject(), ...data });
+    const { amount: _a, currency: _c, ...kept } = e.toObject();
+    const body = await validateBody({ ...kept, ...data }, e);
     Object.assign(e, body);
     e.attachments.push(...toAttachments(files, actor._id));
     const wasReturned = e.status === EXPENSE_STATUS.RETURNED;
     e.status = EXPENSE_STATUS.PENDING;
     e.history.push({ action: wasReturned ? 'resubmitted' : 'updated', by: actor._id, comment: data.comment });
     await e.save();
+    await refreshTripFlagsSafe(e.trip);
+    const fresh = await Expense.findById(e._id);
     if (wasReturned) {
-      await notifyPermission('expenses.review', { title: 'Expense Resubmitted', message: `${e.expenseNumber} was corrected and resubmitted.`, type: 'expense_resubmitted', entityType: 'expense', entityId: e._id }, { exclude: actor._id });
+      await notifyPermission('expenses.review', { title: 'Expense Resubmitted', message: `${e.expenseNumber} was corrected and resubmitted.${flagSummary(fresh)}`, type: 'expense_resubmitted', entityType: 'expense', entityId: e._id }, { exclude: actor._id });
     }
-    return e;
+    return fresh || e;
   } catch (err) {
     dropFiles(files);
     throw err;
@@ -156,7 +211,8 @@ export async function removeExpenseAttachment(actor, id, attId) {
   const att = await removeAttachment(e, attId, RECEIPT_DIR);
   e.history.push({ action: 'updated', by: actor._id, comment: `Removed ${att.originalName}` });
   await e.save();
-  return { expense: e, removed: att };
+  await refreshTripFlagsSafe(e.trip);
+  return { expense: (await Expense.findById(e._id)) || e, removed: att };
 }
 
 // ---------------------------------------------------------------- review
@@ -191,6 +247,8 @@ export async function reviewExpense(actor, id, { decision, comment }) {
   e.reviewedAt = new Date();
   e.history.push({ action: { approve: 'approved', return: 'returned', reject: 'rejected' }[decision], by: actor._id, comment: note });
   await e.save();
+  // A rejected fuel claim no longer counts towards the trip's fuel total
+  if (decision === 'reject') await refreshTripFlagsSafe(e.trip?._id || e.trip);
 
   const label = { approve: 'Approved', return: 'Returned For Correction', reject: 'Rejected' }[decision];
   await createNotification({
@@ -237,6 +295,7 @@ const POPULATE = [
   { path: 'submittedBy', select: 'name' },
   { path: 'reviewedBy', select: 'name' },
   { path: 'history.by', select: 'name' },
+  { path: 'flags.related', select: 'expenseNumber status' },
 ];
 
 export async function listExpenses(actor, query) {
@@ -247,6 +306,7 @@ export async function listExpenses(actor, query) {
   if (query.category) filter.category = String(query.category);
   if (query.trip) filter.trip = query.trip;
   if (query.highValue === 'true') filter.isHighValue = true;
+  if (query.flagged === 'true') filter.flagCount = { $gt: 0 };
   if (query.reconciled === 'true') filter.reconciled = true;
   if (query.reconciled === 'false') filter.reconciled = false;
   const spent = dateRange(query.from, query.to);
@@ -261,14 +321,14 @@ export async function listExpenses(actor, query) {
     Expense.aggregate([{ $match: filter }, { $group: { _id: '$status', count: { $sum: 1 }, amount: { $sum: '$amount' } } }]),
   ]);
   const summary = Object.fromEntries(totals.map((t) => [t._id, { count: t.count, amount: Math.round(t.amount * 100) / 100 }]));
-  return { items: items.map(stripFile), meta: { ...buildPageMeta(total, page, limit), summary } };
+  return { items: items.map((e) => forViewer(actor, stripFile(e))), meta: { ...buildPageMeta(total, page, limit), summary } };
 }
 
 const stripFile = (e) => shapeExpense(e);
 
 export async function getExpense(actor, id) {
   await findOwned(actor, id);
-  return stripFile(await Expense.findById(id).populate(POPULATE).lean());
+  return forViewer(actor, stripFile(await Expense.findById(id).populate(POPULATE).lean()));
 }
 
 // One receipt file (default: the first) after access has been checked

@@ -15,6 +15,26 @@ const vehicleTypeSchema = new mongoose.Schema(
   { _id: false },
 );
 
+// Fraud-check defaults. Exported so older settings documents (saved before these
+// existed) still get every value – see settings.service.js.
+export const FRAUD_DEFAULTS = Object.freeze({
+  fuelPricePerLitre: 0, // today's fuel price; 0 = price check off
+  fuelPriceTolerancePct: 10, // litres x price may differ from the amount by this much
+  fuelEfficiencyTolerancePct: 30, // fuel claimed may exceed the normal need by this much
+  offRouteKm: 15, // an expense this far off the recorded route is flagged
+  requireOdometerPhoto: true, // start / complete need a photo of the odometer
+  requireLocation: false, // start / complete / expenses are refused without phone GPS
+});
+
+// 1 unit of `currency` = `rate` units of the company currency (e.g. AED 1 = INR 25.37)
+const exchangeRateSchema = new mongoose.Schema(
+  {
+    currency: { type: String, required: true, trim: true, uppercase: true, maxlength: 3 },
+    rate: { type: Number, required: true, min: 0 },
+  },
+  { _id: false },
+);
+
 const settingsSchema = new mongoose.Schema(
   {
     _id: { type: String, default: 'company' },
@@ -50,6 +70,18 @@ const settingsSchema = new mongoose.Schema(
       highValueThreshold: { type: Number, min: 0, default: 5000 },
       // Max file size for receipts (MB)
       maxReceiptMb: { type: Number, min: 1, max: 20, default: 5 },
+    },
+    // Currencies expenses may be recorded in (besides the company currency), with their rate.
+    // Cleared when the company currency changes, because every rate is relative to it.
+    exchangeRates: { type: [exchangeRateSchema], default: [] },
+    exchangeRatesUpdatedAt: Date,
+    fraudChecks: {
+      fuelPricePerLitre: { type: Number, min: 0, default: FRAUD_DEFAULTS.fuelPricePerLitre },
+      fuelPriceTolerancePct: { type: Number, min: 0, max: 100, default: FRAUD_DEFAULTS.fuelPriceTolerancePct },
+      fuelEfficiencyTolerancePct: { type: Number, min: 0, max: 300, default: FRAUD_DEFAULTS.fuelEfficiencyTolerancePct },
+      offRouteKm: { type: Number, min: 1, max: 500, default: FRAUD_DEFAULTS.offRouteKm },
+      requireOdometerPhoto: { type: Boolean, default: FRAUD_DEFAULTS.requireOdometerPhoto },
+      requireLocation: { type: Boolean, default: FRAUD_DEFAULTS.requireLocation },
     },
     maintenance: {
       // Default distance between services (km) for the next-service calculation

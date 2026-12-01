@@ -1,5 +1,6 @@
 import mongoose from 'mongoose';
 import { TRIP_STATUS } from '../utils/constants.js';
+import { attachmentSchema, geoPointSchema, publicAttachment } from './attachment.js';
 
 export const TRIP_APPROVAL_STATUS = Object.freeze({
   PENDING: 'Pending',
@@ -168,6 +169,12 @@ const tripSchema = new mongoose.Schema(
       type: Number,
       min: [0, 'Ending odometer cannot be negative'],
     },
+    // Phone GPS when the driver started / completed the trip
+    startGeo: geoPointSchema,
+    endGeo: geoPointSchema,
+    // Photo of the odometer at start / end (served via GET /api/trips/:id/odometer-photo/:which)
+    startOdometerPhoto: attachmentSchema,
+    endOdometerPhoto: attachmentSchema,
     totalDistance: {
       type: Number,
       min: [0, 'Total distance cannot be negative'],
@@ -193,6 +200,7 @@ const tripSchema = new mongoose.Schema(
         message: { type: String, trim: true, maxlength: 500 },
         location: { type: String, trim: true, maxlength: 200 },
         fuelLitres: { type: Number, min: 0 },
+        geo: geoPointSchema, // phone GPS when the update was sent
         at: { type: Date, default: Date.now },
         by: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
       },
@@ -226,6 +234,13 @@ const tripSchema = new mongoose.Schema(
   },
   {
     timestamps: true,
+    toJSON: {
+      // Stored file names stay on the server
+      transform: (_d, r) => {
+        for (const k of ['startOdometerPhoto', 'endOdometerPhoto']) if (r[k]) r[k] = publicAttachment(r[k]);
+        return r;
+      },
+    },
   }
 );
 

@@ -1,3 +1,5 @@
+import { sendAttachment } from '../services/attachment.service.js';
+import { ODOMETER_DIR } from '../middleware/upload.js';
 import * as tripService from '../services/trip.service.js';
 import { userCan } from '../middleware/permission.js';
 
@@ -119,7 +121,7 @@ export async function driverRejectTrip(req, res, next) {
 
 export async function driverStartTrip(req, res, next) {
   try {
-    const trip = await tripService.driverStartTrip(req.user, req.params.id, req.body);
+    const trip = await tripService.driverStartTrip(req.user, req.params.id, req.body, req.uploadedFiles);
     res.json({ success: true, trip });
   } catch (err) {
     next(err);
@@ -146,7 +148,7 @@ export async function driverResumeTrip(req, res, next) {
 
 export async function driverCompleteTrip(req, res, next) {
   try {
-    const trip = await tripService.driverCompleteTrip(req.user, req.params.id, req.body);
+    const trip = await tripService.driverCompleteTrip(req.user, req.params.id, req.body, req.uploadedFiles);
     res.json({ success: true, trip });
   } catch (err) {
     next(err);
@@ -209,7 +211,9 @@ export async function checkAvailability(req, res, next) {
       driver = await availabilityService.validateDriverAvailability(driverId, startTime, endTime, excludeTripId);
     }
 
-    res.json({ success: true, available: true, vehicle, driver });
+    // file lists are not needed here (and stored file names stay private)
+    const noFiles = (d) => d && { ...(d.toObject ? d.toObject() : d), attachments: undefined };
+    res.json({ success: true, available: true, vehicle: noFiles(vehicle), driver: noFiles(driver) });
   } catch (err) {
     next(err);
   }
@@ -247,4 +251,10 @@ export async function addTripEvent(req, res) {
 export async function reviewTrip(req, res) {
   const trip = await tripService.reviewTrip(req.user, req.params.id, req.body);
   res.json({ success: true, message: 'Trip reviewed and closed', trip });
+}
+
+// GET /api/trips/:id/odometer-photo/:which   (start | end) – anyone who may view the trip
+export async function getOdometerPhoto(req, res) {
+  await tripService.assertCanViewTrip(req.user, await tripService.getTripById(req.params.id), canViewAll(req.user));
+  sendAttachment(res, await tripService.getOdometerPhoto(req.params.id, req.params.which), ODOMETER_DIR);
 }

@@ -15,9 +15,18 @@ import {
 } from './availability.service.js';
 import { createNotification, notifyPermission, removeNotificationsFor } from './notification.service.js';
 import { dateRange } from '../utils/dateRange.js';
+import { getSettings } from './settings.service.js';
+import { parseGeo } from '../utils/geo.js';
+import { refreshTripFlagsSafe } from './fraud.service.js';
+import { nameTripPlaces } from './places.service.js';
+import { toAttachments } from './attachment.service.js';
+import { ODOMETER_DIR, removeFiles } from '../middleware/upload.js';
 
 // Vehicle/driver are locked while availability is checked and the trip saved,
 // so two simultaneous requests can never book the same vehicle or driver.
+// Stored odometer-photo file names never leave the server (lean lists skip the toJSON transform)
+const HIDDEN_FILES = '-startOdometerPhoto.fileName -endOdometerPhoto.fileName -startOdometerPhoto.sha256 -endOdometerPhoto.sha256';
+
 export function createTrip(actor, data) {
   return withLocks(lockKeys(data), () => createTripUnlocked(actor, data));
 }
@@ -160,9 +169,10 @@ async function createTripUnlocked(actor, data) {
 
 export async function getTripById(id) {
   const trip = await Trip.findById(id)
-    .populate('vehicle')
+    .populate('vehicle', '-attachments')
     .populate({
       path: 'driver',
+      select: '-attachments',
       populate: { path: 'user', select: 'name email phone' },
     })
     .populate('createdBy', 'name email role')
@@ -202,6 +212,7 @@ export async function listTrips({ page = 1, limit = 10, search, status, approval
 
   const [trips, total] = await Promise.all([
     Trip.find(query)
+      .select(HIDDEN_FILES)
       .populate('vehicle', 'registrationNumber name type')
       .populate('driver', 'fullName phone licenseNumber')
       .populate('createdBy', 'name role')
@@ -497,7 +508,8 @@ export async function getDriverTrips(actor, { status }) {
   if (status) query.status = status;
 
   return Trip.find(query)
-    .populate('vehicle')
+    .select(HIDDEN_FILES)
+    .populate('vehicle', '-attachments')
     .sort({ scheduledStartTime: -1 })
     .lean();
 }
@@ -583,7 +595,40 @@ export async function driverRejectTrip(actor, id, reason) {
   return getTripById(trip._id);
 }
 
-export async function driverStartTrip(actor, id, { startingOdometer }) {
+/*
+ * Proof for start / complete: the odometer photo and the phone's GPS.
+ * Which ones are mandatory comes from Settings → Fraud checks.
+ * Returns { photo, geo }; throws (after deleting the upload) when something required is missing.
+ */
+async function odometerProof(actor, body, files) {
+  const [photoFile, ...extra] = files || [];
+  removeFiles(ODOMETER_DIR, extra.map((f) => f.filename));
+  const drop = () => photoFile && removeFiles(ODOMETER_DIR, [photoFile.filename]);
+  const { fraudChecks } = await getSettings();
+  const geo = parseGeo(body);
+  if (fraudChecks.requireOdometerPhoto && !photoFile) {
+    throw new AppError('Take a photo of the odometer showing the reading.', 400);
+  }
+  if (fraudChecks.requireLocation && !geo) {
+    drop();
+    throw new AppError('Turn on location on your phone and allow this app to use it, then try again.', 400);
+  }
+  return { photo: photoFile ? toAttachments([photoFile], actor._id)[0] : undefined, geo, drop };
+}
+
+export async function driverStartTrip(actor, id, body, files = []) {
+  let proof;
+  try {
+    proof = await odometerProof(actor, body, files);
+    return await startTripWithProof(actor, id, body, proof);
+  } catch (err) {
+    if (!proof) removeFiles(ODOMETER_DIR, (files || []).map((f) => f.filename));
+    else if (!proof.saved) proof.drop();
+    throw err;
+  }
+}
+
+async function startTripWithProof(actor, id, { startingOdometer }, proof) {
   const driver = await getDriverForUser(actor._id);
   const trip = await Trip.findById(id);
   if (!trip) throw new AppError('Trip not found.', 404);
@@ -611,14 +656,18 @@ export async function driverStartTrip(actor, id, { startingOdometer }) {
   trip.status = 'In Progress';
   trip.actualStartTime = new Date();
   trip.startingOdometer = odo;
+  if (proof.geo) trip.startGeo = proof.geo;
+  if (proof.photo) trip.startOdometerPhoto = proof.photo;
 
   trip.statusHistory.push({
     action: 'STARTED',
     performedBy: actor._id,
-    details: `Trip started with starting odometer ${odo} km`,
+    details: `Trip started with starting odometer ${odo} km${proof.photo ? ' (photo)' : ''}${proof.geo ? '' : ' – no phone location'}`,
   });
 
   await trip.save();
+  proof.saved = true; // the photo now belongs to the trip
+  if (proof.geo) nameTripPlaces(trip._id);
 
   // Update vehicle status & current odometer
   if (trip.vehicle) {
@@ -695,7 +744,19 @@ export async function driverResumeTrip(actor, id) {
   return getTripById(trip._id);
 }
 
-export async function driverCompleteTrip(actor, id, { endingOdometer }) {
+export async function driverCompleteTrip(actor, id, body, files = []) {
+  let proof;
+  try {
+    proof = await odometerProof(actor, body, files);
+    return await completeTripWithProof(actor, id, body, proof);
+  } catch (err) {
+    if (!proof) removeFiles(ODOMETER_DIR, (files || []).map((f) => f.filename));
+    else if (!proof.saved) proof.drop();
+    throw err;
+  }
+}
+
+async function completeTripWithProof(actor, id, { endingOdometer }, proof) {
   const driver = await getDriverForUser(actor._id);
   const trip = await Trip.findById(id);
   if (!trip) throw new AppError('Trip not found.', 404);
@@ -727,14 +788,20 @@ export async function driverCompleteTrip(actor, id, { endingOdometer }) {
   trip.completedAt = new Date();
   trip.endingOdometer = endOdo;
   trip.totalDistance = totalDist;
+  if (proof.geo) trip.endGeo = proof.geo;
+  if (proof.photo) trip.endOdometerPhoto = proof.photo;
 
   trip.statusHistory.push({
     action: 'COMPLETED',
     performedBy: actor._id,
-    details: `Trip completed. Ending odometer ${endOdo} km. Total distance: ${totalDist} km.`,
+    details: `Trip completed. Ending odometer ${endOdo} km${proof.photo ? ' (photo)' : ''}. Total distance: ${totalDist} km.${proof.geo ? '' : ' No phone location.'}`,
   });
 
   await trip.save();
+  proof.saved = true; // the photo now belongs to the trip
+  if (proof.geo) nameTripPlaces(trip._id);
+  // Distance and end location are now known: re-run the fuel and route checks on the trip's expenses
+  await refreshTripFlagsSafe(trip._id);
 
   // Reset vehicle status & update odometer
   if (trip.vehicle) {
@@ -857,6 +924,7 @@ export async function getTripSchedule({ startDate, endDate }) {
   return Trip.find({
     scheduledStartTime: { $gte: start, $lte: end },
   })
+    .select(HIDDEN_FILES)
     .populate('vehicle', 'registrationNumber name type')
     .populate('driver', 'fullName phone')
     .sort({ scheduledStartTime: 1 })
@@ -879,7 +947,9 @@ export async function assertCanViewTrip(user, trip, canViewAll) {
 // ---------------------------------------------------------------------------
 // DRIVER JOURNEY UPDATES (location / notes / delays / fuel / issues)
 // ---------------------------------------------------------------------------
-export async function addTripEvent(actor, id, { eventType = 'note', message, location, fuelLitres }) {
+export async function addTripEvent(actor, id, body = {}) {
+  const { eventType = 'note', message, location, fuelLitres } = body;
+  const geo = parseGeo(body);
   const driver = await getDriverForUser(actor._id);
   const trip = await Trip.findById(id);
   if (!trip) throw new AppError('Trip not found.', 404);
@@ -887,10 +957,15 @@ export async function addTripEvent(actor, id, { eventType = 'note', message, loc
   if (!['In Progress', 'Paused'].includes(trip.status)) {
     throw new AppError('Journey updates can only be added while the trip is in progress or paused.', 400);
   }
-  if (!message && !location) throw new AppError('Add a note or a location.', 400);
+  if (!message && !location && !geo) throw new AppError('Add a note or a location.', 400);
 
-  trip.events.push({ eventType, message, location, fuelLitres, by: actor._id });
+  trip.events.push({ eventType, message, location, fuelLitres, geo, by: actor._id });
   await trip.save();
+  // A new route point can confirm or contradict where earlier expenses were submitted
+  if (geo) {
+    await refreshTripFlagsSafe(trip._id);
+    nameTripPlaces(trip._id);
+  }
 
   if (['delay', 'issue'].includes(eventType)) {
     await notifyPermission('trips.approve', {
@@ -937,4 +1012,16 @@ export async function reviewTrip(actor, id, { notes }) {
   await createNotification({ recipient: trip.createdBy, ...payload });
   if (trip.driver?.user) await createNotification({ recipient: trip.driver.user, link: '/trips/driver', ...payload });
   return getTripById(trip._id);
+}
+
+// ---------------------------------------------------------------------------
+// ODOMETER PHOTOS (start | end) – caller has already checked the user may view the trip
+// ---------------------------------------------------------------------------
+export async function getOdometerPhoto(id, which) {
+  const key = { start: 'startOdometerPhoto', end: 'endOdometerPhoto' }[which];
+  if (!key) throw new AppError('Photo must be "start" or "end".', 400);
+  const trip = await Trip.findById(id).select(key).lean();
+  if (!trip) throw new AppError('Trip not found.', 404);
+  if (!trip[key]?.fileName) throw new AppError('No odometer photo for this trip.', 404);
+  return trip[key];
 }

@@ -16,15 +16,21 @@ import { ADMIN, BASE, call, check, loginAs, summary } from './lib/testClient.js'
 const S = Date.now().toString(36).toUpperCase();
 const PASS = 'Flow@12345';
 const created = { roles: [], users: [], vehicles: [], drivers: [], trips: [] };
+let restoreSettings = null;
+// Phone GPS points: start/updates in Chennai, end in Vellore (~125 km apart)
+const CHENNAI = { lat: 13.0827, lng: 80.2707, accuracy: 20 };
+const ON_ROUTE = { lat: 12.9675, lng: 79.9419, accuracy: 20 }; // Sriperumbudur, on the way
+const OFF_ROUTE = { lat: 11.9416, lng: 79.8083, accuracy: 20 }; // Puducherry, ~65 km off
+const VELLORE = { lat: 12.9165, lng: 79.1325, accuracy: 20 };
 const hours = (h) => new Date(Date.now() + h * 3600 * 1000).toISOString();
 
 // 1×1 PNG used as a receipt
 const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 
-async function upload(method, path, token, fields, withReceipt) {
+async function upload(method, path, token, fields, withReceipt, fileField = 'receipt') {
   const form = new FormData();
   for (const [k, v] of Object.entries(fields)) form.append(k, String(v));
-  if (withReceipt) form.append('receipt', new Blob([PNG], { type: 'image/png' }), 'receipt.png');
+  if (withReceipt) form.append(fileField, new Blob([PNG], { type: 'image/png' }), `${fileField}.png`);
   const res = await fetch(BASE + path, { method, headers: { Authorization: `Bearer ${token}` }, body: form });
   return { status: res.status, json: await res.json().catch(() => ({})) };
 }
@@ -48,6 +54,10 @@ async function makeUser(A, name, role) {
 async function run() {
   const A = (await loginAs(ADMIN.email, ADMIN.password)).token;
   const settings = (await call('GET', '/settings', { token: A })).json.data;
+  // Fraud checks with known values for this run (restored in cleanup)
+  restoreSettings = { token: A, fraudChecks: settings.fraudChecks, exchangeRates: settings.exchangeRates || [] };
+  await call('PUT', '/settings', { token: A, body: { fraudChecks: { fuelPricePerLitre: 100, fuelPriceTolerancePct: 10, fuelEfficiencyTolerancePct: 30, offRouteKm: 15, requireOdometerPhoto: true, requireLocation: false } } });
+  const FUEL = settings.expenseCategories.find((c) => /fuel/i.test(c));
   const vtype = settings.vehicleTypes[0];
   check('settings provide option lists', !!vtype && settings.expenseCategories.length > 0 && settings.licenceClasses.length > 0);
 
@@ -130,31 +140,76 @@ async function run() {
 
   // ---------------------------------------------------------- driver execution
   check('driver accepts -> 200', (await call('PATCH', `/trips/${T1}/accept`, { token: drv1.token })).status === 200);
-  check('odometer below vehicle reading rejected', (await call('PATCH', `/trips/${T1}/start`, { token: drv1.token, body: { startingOdometer: 900 } })).status === 400);
-  const start = await call('PATCH', `/trips/${T1}/start`, { token: drv1.token, body: { startingOdometer: 1000 } });
-  check('driver starts trip -> In Progress', start.status === 200 && start.json.trip?.status === 'In Progress', start.json);
+  const kmpl = await call('PUT', `/vehicles/${V}`, { token: A, body: { fuelEfficiencyKmpl: 12 } });
+  check('vehicle mileage (km/L) can be set', kmpl.json.data?.fuelEfficiencyKmpl === 12, kmpl.json);
+  check('odometer below vehicle reading rejected', (await upload('PATCH', `/trips/${T1}/start`, drv1.token, { startingOdometer: 900, ...CHENNAI }, true, 'photo')).status === 400);
+  const noPhoto = await call('PATCH', `/trips/${T1}/start`, { token: drv1.token, body: { startingOdometer: 1000 } });
+  check('start without odometer photo -> 400', noPhoto.status === 400 && /photo/i.test(noPhoto.json.message), noPhoto.json);
+  const start = await upload('PATCH', `/trips/${T1}/start`, drv1.token, { startingOdometer: 1000, ...CHENNAI }, true, 'photo');
+  check('driver starts trip with photo + GPS -> In Progress', start.status === 200 && start.json.trip?.status === 'In Progress' && start.json.trip?.startGeo?.lat === CHENNAI.lat && !!start.json.trip?.startOdometerPhoto, start.json);
+  check('stored photo file name is not exposed', !start.json.trip?.startOdometerPhoto?.fileName && !start.json.trip?.startOdometerPhoto?.sha256);
+  const photo = await fetch(`${BASE}/trips/${T1}/odometer-photo/start`, { headers: { Authorization: `Bearer ${mgr.token}` } });
+  check('manager can view the start odometer photo', photo.status === 200 && photo.headers.get('content-type') === 'image/png', photo.status);
+  check('another driver cannot view the photo -> 404', (await fetch(`${BASE}/trips/${T1}/odometer-photo/start`, { headers: { Authorization: `Bearer ${drv2.token}` } })).status === 404);
   const vehOnTrip = await call('GET', `/vehicles/${V}`, { token: A });
   check('vehicle live status = on_trip', vehOnTrip.json.data?.liveStatus === 'on_trip', vehOnTrip.json.data?.liveStatus);
-  const ev = await call('PATCH', `/trips/${T1}/events`, { token: drv1.token, body: { eventType: 'location', location: 'Highway checkpoint', message: 'On schedule' } });
-  check('driver posts a journey update', ev.status === 200 && ev.json.trip?.events?.length === 1, ev.json);
+  const ev = await call('PATCH', `/trips/${T1}/events`, { token: drv1.token, body: { eventType: 'location', location: 'Highway checkpoint', message: 'On schedule', geo: CHENNAI } });
+  check('driver posts a journey update with GPS', ev.status === 200 && ev.json.trip?.events?.length === 1 && ev.json.trip.events[0].geo?.lat === CHENNAI.lat, ev.json);
   check('pause -> Paused', (await call('PATCH', `/trips/${T1}/pause`, { token: drv1.token })).json.trip?.status === 'Paused');
   check('resume -> In Progress', (await call('PATCH', `/trips/${T1}/resume`, { token: drv1.token })).json.trip?.status === 'In Progress');
 
   // Expenses during the trip
-  const exNoReceipt = await upload('POST', '/expenses', drv1.token, { trip: T1, category: settings.expenseCategories[0], amount: 750, description: 'Fuel' }, false);
+  const exNoReceipt = await upload('POST', '/expenses', drv1.token, { trip: T1, category: settings.expenseCategories[0], amount: 750, description: 'Fuel', ...ON_ROUTE }, false);
   check('driver submits expense (no receipt yet) -> 201', exNoReceipt.status === 201 && /^EX-\d+$/.test(exNoReceipt.json.data?.expenseNumber), exNoReceipt.json);
   const EX1 = exNoReceipt.json.data._id;
   const ex2 = await upload('POST', '/expenses', drv1.token, { trip: T1, category: settings.expenseCategories[1] || settings.expenseCategories[0], amount: 120 }, true);
   check('driver submits expense with receipt -> 201', ex2.status === 201 && ex2.json.data?.receipt?.originalName === 'receipt.png', ex2.json);
   const EX2 = ex2.json.data._id;
   check('bad category -> 400', (await upload('POST', '/expenses', drv1.token, { trip: T1, category: 'Spa day', amount: 10 }, false)).status === 400);
+  // Padded fuel bill, submitted off the route, reusing EX2's receipt image
+  const ex3 = FUEL ? await upload('POST', '/expenses', drv1.token, { trip: T1, category: FUEL, amount: 3600, fuelLitres: 30, ...OFF_ROUTE }, true) : null;
+  const EX3 = ex3?.json.data?._id;
+  check('padded fuel expense is accepted (flags never block) -> 201', !FUEL || ex3.status === 201, ex3?.json);
+  const ex4 = await upload('POST', '/expenses', drv1.token, { trip: T1, category: settings.expenseCategories[1] || settings.expenseCategories[0], amount: 120 }, false);
+  check('driver does not see red flags or GPS in the response', ex4.status === 201 && ex4.json.data?.flags === undefined && ex3?.json.data?.geo === undefined, ex4.json.data);
+  const f4 = (await call('GET', `/expenses/${ex4.json.data?._id}`, { token: acct.token })).json.data?.flags || [];
+  check('same amount/category/day as EX2 flagged as possible duplicate', f4.some((f) => f.code === 'POSSIBLE_DUPLICATE'), f4);
+  // Expense paid in another currency: converted to the company currency with the admin's rate
+  const foreign = settings.company.currency === 'AED' ? 'USD' : 'AED';
+  const unknown = settings.company.currency === 'JPY' ? 'KRW' : 'JPY';
+  const rates = await call('PUT', '/settings', { token: A, body: { exchangeRates: [{ currency: foreign, rate: 25 }] } });
+  check('admin saves an exchange rate', rates.status === 200 && rates.json.data?.exchangeRates?.[0]?.rate === 25, rates.json);
+  check('rate for the company currency itself -> 400', (await call('PUT', '/settings', { token: A, body: { exchangeRates: [{ currency: settings.company.currency, rate: 2 }] } })).status === 400);
+  const fx = await upload('POST', '/expenses', drv1.token, { trip: T1, category: settings.expenseCategories.at(-1), amount: 100, currency: foreign }, false);
+  check(`expense in ${foreign} converted: 100 x 25 = 2500 ${settings.company.currency}`, fx.status === 201 && fx.json.data?.amount === 2500 && fx.json.data?.currency === settings.company.currency && fx.json.data?.originalAmount === 100 && fx.json.data?.originalCurrency === foreign && fx.json.data?.exchangeRate === 25, fx.json);
+  const noRate = await upload('POST', '/expenses', drv1.token, { trip: T1, category: settings.expenseCategories.at(-1), amount: 100, currency: unknown }, false);
+  check('currency without a rate -> 400', noRate.status === 400 && /exchange rate/i.test(noRate.json.message), noRate.json);
+  const latest = await call('GET', '/settings/exchange-rates/latest', { token: A });
+  check('latest online rates offered to admin (or a clear error offline)', (latest.status === 200 && latest.json.data?.rates?.[foreign] > 0) || latest.status === 502, latest.status);
+  check('driver cannot fetch rates -> 403', (await call('GET', '/settings/exchange-rates/latest', { token: drv1.token })).status === 403);
   check("driver can't claim on someone else's trip -> 403", (await upload('POST', '/expenses', drv2.token, { trip: T1, category: settings.expenseCategories[0], amount: 10 }, false)).status === 403);
 
-  check('ending odometer below start rejected', (await call('PATCH', `/trips/${T1}/complete`, { token: drv1.token, body: { endingOdometer: 999 } })).status === 400);
-  const done = await call('PATCH', `/trips/${T1}/complete`, { token: drv1.token, body: { endingOdometer: 1180 } });
+  check('ending odometer below start rejected', (await upload('PATCH', `/trips/${T1}/complete`, drv1.token, { endingOdometer: 999 }, true, 'photo')).status === 400);
+  check('complete without odometer photo -> 400', (await call('PATCH', `/trips/${T1}/complete`, { token: drv1.token, body: { endingOdometer: 1180 } })).status === 400);
+  const done = await upload('PATCH', `/trips/${T1}/complete`, drv1.token, { endingOdometer: 1180, ...VELLORE }, true, 'photo');
   check('driver completes trip, distance computed by backend', done.json.trip?.status === 'Completed' && done.json.trip?.totalDistance === 180, done.json);
   const vehAfter = await call('GET', `/vehicles/${V}`, { token: A });
   check('vehicle odometer updated + available again', vehAfter.json.data?.currentOdometer === 1180 && vehAfter.json.data?.liveStatus === 'available', vehAfter.json.data);
+
+  // ---------------------------------------------------------- red flags (recalculated now distance + end GPS are known)
+  if (EX3) {
+    const f3 = (await call('GET', `/expenses/${EX3}`, { token: acct.token })).json.data?.flags || [];
+    const codes = f3.map((f) => f.code);
+    check('fuel 2x above normal flagged (30 L for 180 km at 12 km/L)', codes.includes('FUEL_OVER_NORMAL'), f3);
+    check('litres x price mismatch flagged (30 L x 100 = 3000, claimed 3600)', codes.includes('FUEL_PRICE_MISMATCH'), f3);
+    check('expense submitted ~65 km off route flagged', codes.includes('OFF_ROUTE'), f3);
+    check('reused receipt image flagged', !!f3.find((f) => f.code === 'DUPLICATE_RECEIPT')?.related?.expenseNumber, f3);
+    const flagged = await call('GET', '/expenses?flagged=true&limit=50', { token: acct.token });
+    check('?flagged=true lists flagged expenses', flagged.json.data?.some((e) => e._id === EX3), flagged.json.meta);
+  }
+  const f1 = (await call('GET', `/expenses/${EX1}`, { token: acct.token })).json.data?.flags || [];
+  check('expense submitted on the route is not flagged off-route', !f1.some((f) => f.code === 'OFF_ROUTE'), f1);
+  check('trip end GPS recorded', done.json.trip?.endGeo?.lat === VELLORE.lat);
 
   // ---------------------------------------------------------- accountant
   const q = await call('GET', '/expenses?status=Pending', { token: acct.token });
@@ -246,6 +301,7 @@ async function run() {
 }
 
 async function cleanup() {
+  if (restoreSettings) await call('PUT', '/settings', { token: restoreSettings.token, body: { fraudChecks: restoreSettings.fraudChecks, exchangeRates: restoreSettings.exchangeRates } });
   const tripIds = created.trips.filter(Boolean);
   // ids of everything the run produced, so no notification is left pointing at a deleted record
   const expenseIds = (await Expense.find({ trip: { $in: tripIds } }).select('_id').lean()).map((e) => e._id);

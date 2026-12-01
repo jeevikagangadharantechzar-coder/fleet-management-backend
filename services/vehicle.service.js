@@ -12,7 +12,7 @@ import { ATTACHMENT_DIR, removeFiles } from '../middleware/upload.js';
 // Plain object for API responses / audit (stored file names stay private)
 const out = (v) => ({ ...v, attachments: publicAttachments(v.attachments) });
 
-const FIELDS = ['registrationNumber', 'name', 'type', 'capacity', 'cargoCapacityKg', 'currentOdometer', 'nextServiceKm', 'notes'];
+const FIELDS = ['registrationNumber', 'name', 'type', 'capacity', 'cargoCapacityKg', 'currentOdometer', 'nextServiceKm', 'notes', 'fuelEfficiencyKmpl'];
 
 async function normalise(data, existing) {
   const settings = await getSettings();

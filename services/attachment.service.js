@@ -10,7 +10,7 @@ import { removeFiles } from '../middleware/upload.js';
 
 // multer files -> attachment sub-documents
 export const toAttachments = (files, userId) =>
-  (files || []).map((f) => ({ fileName: f.filename, originalName: f.originalname, mimeType: f.mimetype, size: f.size, uploadedBy: userId, uploadedAt: new Date() }));
+  (files || []).map((f) => ({ fileName: f.filename, originalName: f.originalname, mimeType: f.mimetype, size: f.size, sha256: f.sha256, uploadedBy: userId, uploadedAt: new Date() }));
 
 // Adds uploaded files to a (non-lean) document and saves it. Cleans up the files on failure.
 export async function addAttachments(doc, files, userId, dir) {

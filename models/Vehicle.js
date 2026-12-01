@@ -36,6 +36,12 @@ const vehicleSchema = new mongoose.Schema(
       default: 0,
       min: [0, 'Odometer reading cannot be negative'],
     },
+    // Normal mileage (km per litre). Used to flag fuel claims far above what the distance needs.
+    fuelEfficiencyKmpl: {
+      type: Number,
+      min: [0, 'Mileage cannot be negative'],
+      max: [100, 'Mileage looks wrong (over 100 km/L)'],
+    },
     status: {
       type: String,
       enum: Object.values(VEHICLE_STATUS),

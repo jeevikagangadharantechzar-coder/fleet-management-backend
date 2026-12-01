@@ -165,7 +165,9 @@ export async function getAvailableVehicles(startTime, endTime, excludeTripId = n
     documents: { $not: { $elemMatch: { $or: [{ expiryDate: { $lt: now } }, { isValid: false }] } } },
     // not overdue for service
     $expr: { $not: { $and: [{ $ne: [{ $ifNull: ['$nextServiceKm', null] }, null] }, { $gte: ['$currentOdometer', '$nextServiceKm'] }] } },
-  }).lean();
+  })
+    .select('-attachments')
+    .lean();
 }
 
 /**
@@ -194,6 +196,7 @@ export async function getAvailableDrivers(startTime, endTime, excludeTripId = nu
       { licenseExpiryDate: { $exists: false } },
     ],
   })
+    .select('-attachments')
     .populate('user', 'name email')
     .lean();
 }

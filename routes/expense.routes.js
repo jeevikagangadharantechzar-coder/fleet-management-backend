@@ -23,7 +23,7 @@ import { audit } from '../services/audit.service.js';
 const router = Router();
 router.use(protect);
 const id = [param('id').isMongoId().withMessage('Invalid expense id')];
-const label = (e) => `${e.expenseNumber} · ${e.category} ${e.currency} ${e.amount}`;
+const label = (e) => `${e.expenseNumber} · ${e.category} ${e.currency} ${e.amount}${e.originalCurrency ? ` (${e.originalCurrency} ${e.originalAmount} @ ${e.exchangeRate})` : ''}`;
 
 router.get('/', requireAnyPermission('expenses.view', 'expenses.submit'), async (req, res) => {
   const { items, meta } = await svc.listExpenses(req.user, req.query);
@@ -33,7 +33,7 @@ router.get('/', requireAnyPermission('expenses.view', 'expenses.submit'), async 
 router.post('/', requirePermission('expenses.submit'), uploadReceipt, async (req, res) => {
   const e = await svc.submitExpense(req.user, req.body, req.uploadedFiles);
   await audit(req, { action: 'expense.submit', entityType: 'expense', entityId: e._id, entityLabel: e.expenseNumber, summary: `Submitted ${label(e)}`, after: e });
-  res.status(201).json({ success: true, message: 'Expense submitted for review', data: e });
+  res.status(201).json({ success: true, message: 'Expense submitted for review', data: svc.forViewer(req.user, e) });
 });
 
 router.get('/:id', requireAnyPermission('expenses.view', 'expenses.submit'), id, validate, async (req, res) => {
@@ -54,14 +54,14 @@ router.get('/:id/attachments/:attId', requireAnyPermission('expenses.view', 'exp
 router.delete('/:id/attachments/:attId', requirePermission('expenses.submit'), attId, validate, async (req, res) => {
   const { expense: e, removed } = await svc.removeExpenseAttachment(req.user, req.params.id, req.params.attId);
   await audit(req, { action: 'expense.attachment.remove', entityType: 'expense', entityId: e._id, entityLabel: e.expenseNumber, summary: `Removed ${removed.originalName} from ${e.expenseNumber}` });
-  res.json({ success: true, message: 'File removed', data: e });
+  res.json({ success: true, message: 'File removed', data: svc.forViewer(req.user, e) });
 });
 
 // multipart: fields + "receipts" (several files) or "receipt" (one) – new files are added to the existing ones
 router.put('/:id', requirePermission('expenses.submit'), id, validate, uploadReceipt, async (req, res) => {
   const e = await svc.resubmitExpense(req.user, req.params.id, req.body, req.uploadedFiles);
   await audit(req, { action: 'expense.resubmit', entityType: 'expense', entityId: e._id, entityLabel: e.expenseNumber, summary: `Resubmitted ${label(e)}` });
-  res.json({ success: true, message: 'Expense resubmitted', data: e });
+  res.json({ success: true, message: 'Expense resubmitted', data: svc.forViewer(req.user, e) });
 });
 
 router.patch(
