@@ -14,10 +14,11 @@
     "rbac:clear": "node scripts/clearRolePermissions.js",
     "notifications:clean": "node scripts/cleanOrphanNotifications.js",
     "test:workflow": "node scripts/workflowTest.js",
-    "test": "node scripts/smokeTest.js && node scripts/rbacTest.js && node scripts/workflowTest.js",
+    "test": "node scripts/smokeTest.js && node scripts/rbacTest.js && node scripts/workflowTest.js && node scripts/assignOnCreateTest.js",
     "seed:reset": "node scripts/seedReset.js",
     "seed:permissions": "node scripts/seedPermissions.js",
-    "docs:postman": "node scripts/buildPostmanCollection.js"
+    "docs:postman": "node scripts/buildPostmanCollection.js",
+    "test:assign": "node scripts/assignOnCreateTest.js"
   },
   "engines": {
     "node": ">=20"

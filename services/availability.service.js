@@ -111,6 +111,15 @@ export async function validateDriverAvailability(driverId, startTime, endTime, e
     throw new AppError(`Driver ${driver.fullName || 'Driver'} is inactive.`, 400);
   }
 
+  // The driver must be able to sign in to accept and drive the trip.
+  const account = driver.user ? await User.findById(driver.user).select('isActive').lean() : null;
+  if (!account) {
+    throw new AppError(`Driver ${driver.fullName || 'Driver'} has no app account linked, so they could not accept the trip.`, 400);
+  }
+  if (!account.isActive) {
+    throw new AppError(`Driver ${driver.fullName || 'Driver'}'s app account is deactivated.`, 400);
+  }
+
   // Check driving licence validity
   const now = new Date();
   const expiry = driver.licenseExpiryDate || driver.licenseExpiry;
@@ -186,7 +195,7 @@ export async function getAvailableDrivers(startTime, endTime, excludeTripId = nu
   const bookedDriverIds = await Trip.find(query).distinct('driver');
 
   const now = new Date();
-  return Driver.find({
+  const drivers = await Driver.find({
     _id: { $nin: bookedDriverIds },
     isActive: true,
     status: { $nin: [DRIVER_STATUS.INACTIVE, DRIVER_STATUS.ON_LEAVE] },
@@ -197,8 +206,10 @@ export async function getAvailableDrivers(startTime, endTime, excludeTripId = nu
     ],
   })
     .select('-attachments')
-    .populate('user', 'name email')
+    .populate('user', 'name email isActive')
     .lean();
+  // Only drivers who can sign in to accept the trip (linked, active app account)
+  return drivers.filter((d) => d.user && d.user.isActive);
 }
 
 export async function checkAvailability(vehicleId, driverId, startTime, endTime, excludeTripId = null) {

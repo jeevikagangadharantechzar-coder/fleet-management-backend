@@ -16,7 +16,13 @@ const env = {
   mongoUri: process.env.MONGO_URI,
   jwtSecret: process.env.JWT_SECRET,
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || '1d',
-  clientUrl: process.env.CLIENT_URL || 'http://localhost:5173',
+  // Browser origins allowed to call the API (CORS). Comma-separated in CLIENT_URL,
+  // e.g. "http://localhost:5173,http://localhost:8081" (web app + Expo web preview).
+  // Native mobile apps are not browsers and are not affected by this list.
+  clientUrls: (process.env.CLIENT_URL || 'http://localhost:5173')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean),
 };
 
 export default env;

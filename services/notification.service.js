@@ -14,8 +14,9 @@ import { emitToUsers } from '../realtime/socket.js';
  */
 
 const DEFAULT_LINKS = {
-  trip: (id) => `/trips?open=${id}`,
-  expense: (id) => `/expenses?open=${id}`,
+  // Trips and expenses have their own pages (older ?open= links still redirect there)
+  trip: (id) => `/trips/${id}`,
+  expense: (id) => `/expenses/${id}`,
   work_order: (id) => `/maintenance?open=${id}`,
 };
 

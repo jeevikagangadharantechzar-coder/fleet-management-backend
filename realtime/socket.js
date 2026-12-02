@@ -23,7 +23,7 @@ let io = null;
 
 export function initRealtime(server) {
   io = new Server(server, {
-    cors: { origin: env.clientUrl, credentials: true },
+    cors: { origin: env.clientUrls, credentials: true },
     // Plain WebSocket only: no HTTP long-polling requests in the logs.
     transports: ['websocket'],
   });

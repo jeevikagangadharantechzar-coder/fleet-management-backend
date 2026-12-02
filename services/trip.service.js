@@ -15,6 +15,7 @@ import {
 } from './availability.service.js';
 import { createNotification, notifyPermission, removeNotificationsFor } from './notification.service.js';
 import { dateRange } from '../utils/dateRange.js';
+import { userCan } from '../middleware/permission.js';
 import { getSettings } from './settings.service.js';
 import { parseGeo } from '../utils/geo.js';
 import { refreshTripFlagsSafe } from './fraud.service.js';
@@ -49,8 +50,16 @@ async function createTripUnlocked(actor, data) {
     passengerCount = 1,
     cargoDescription,
     tripNotes,
-    requiresApproval = false,
   } = data;
+
+  // "Assign now": giving a vehicle/driver while creating needs the same right as assigning later.
+  if ((vehicleId || driverId) && !userCan(actor, 'trips.assign')) {
+    throw new AppError('You can create trip requests but not assign vehicles or drivers.', 403);
+  }
+
+  // Company setting "New trips need manager approval" (Settings → Trips) applies to every new trip.
+  const settings = await getSettings();
+  const requiresApproval = Boolean(data.requiresApproval) || Boolean(settings.trips?.requireApproval);
 
   const start = new Date(scheduledStartTime);
   const end = new Date(expectedEndTime);
@@ -152,7 +161,8 @@ async function createTripUnlocked(actor, data) {
     );
   }
 
-  if (driver?.user) {
+  // The driver hears about it once the trip is really theirs: now, or after approval (see approveTrip).
+  if (driver?.user && !requiresApproval) {
     await createNotification({
       recipient: driver.user._id || driver.user,
       link: '/trips/driver',
@@ -402,13 +412,32 @@ export async function approveTrip(actor, id) {
     entityId: trip._id,
   });
 
+  const alreadyAssigned = Boolean(trip.vehicle && trip.driver);
   await notifyPermission('trips.assign', {
-    title: 'Trip Approved – Ready For Dispatch',
-    message: `Trip ${trip.tripNumber} has been approved and is ready for vehicle/driver assignment.`,
+    title: alreadyAssigned ? 'Trip Approved – Assigned' : 'Trip Approved – Ready For Dispatch',
+    message: alreadyAssigned
+      ? `Trip ${trip.tripNumber} has been approved and its vehicle and driver are confirmed.`
+      : `Trip ${trip.tripNumber} has been approved and is ready for vehicle/driver assignment.`,
     type: 'trip_approved',
     entityType: 'trip',
     entityId: trip._id,
   });
+
+  // A driver chosen when the trip was created ("Assign now") is told only now that it is approved.
+  if (alreadyAssigned) {
+    const driver = await Driver.findById(trip.driver).select('user');
+    if (driver?.user) {
+      await createNotification({
+        recipient: driver.user,
+        link: '/trips/driver',
+        title: 'New Trip Assigned',
+        message: `You have been assigned to trip ${trip.tripNumber} (${trip.pickupLocation} → ${trip.destination}).`,
+        type: 'trip_assigned',
+        entityType: 'trip',
+        entityId: trip._id,
+      });
+    }
+  }
 
   return getTripById(trip._id);
 }
@@ -637,12 +666,16 @@ async function startTripWithProof(actor, id, { startingOdometer }, proof) {
     throw new AppError('You are not assigned to this trip.', 403);
   }
 
-  if (!['Accepted', 'Assigned'].includes(trip.status)) {
+  // The driver must accept the assignment before driving it.
+  if (trip.status === 'Assigned') {
+    throw new AppError('Accept this trip first. A trip must be accepted before it can be started.', 400);
+  }
+  if (trip.status !== 'Accepted') {
     throw new AppError(`Trip cannot be started from status: ${trip.status}.`, 400);
   }
 
   const odo = Number(startingOdometer);
-  if (isNaN(odo) || odo < 0) {
+  if (startingOdometer === undefined || startingOdometer === '' || isNaN(odo) || odo < 0) {
     throw new AppError('A valid non-negative starting odometer is required.', 400);
   }
   // Odometers only move forward: the start reading can't be below the vehicle's last reading
@@ -770,7 +803,7 @@ async function completeTripWithProof(actor, id, { endingOdometer }, proof) {
   }
 
   const endOdo = Number(endingOdometer);
-  if (isNaN(endOdo)) {
+  if (endingOdometer === undefined || endingOdometer === '' || isNaN(endOdo) || endOdo < 0) {
     throw new AppError('A valid ending odometer reading is required.', 400);
   }
 
