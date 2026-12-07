@@ -42,12 +42,12 @@ router.get('/:id', requireAnyPermission('expenses.view', 'expenses.submit'), id,
 
 // First receipt (kept for older clients); every file is also available by id below.
 router.get('/:id/receipt', requireAnyPermission('expenses.view', 'expenses.submit'), id, validate, async (req, res) => {
-  sendAttachment(res, await svc.receiptAttachment(req.user, req.params.id), RECEIPT_DIR);
+  await sendAttachment(res, await svc.receiptAttachment(req.user, req.params.id), RECEIPT_DIR);
 });
 
 const attId = [...id, param('attId').isMongoId().withMessage('Invalid attachment id')];
 router.get('/:id/attachments/:attId', requireAnyPermission('expenses.view', 'expenses.submit'), attId, validate, async (req, res) => {
-  sendAttachment(res, await svc.receiptAttachment(req.user, req.params.id, req.params.attId), RECEIPT_DIR);
+  await sendAttachment(res, await svc.receiptAttachment(req.user, req.params.id, req.params.attId), RECEIPT_DIR);
 });
 
 // Submitter removes one receipt while the expense is Pending / Returned

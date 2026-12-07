@@ -256,5 +256,5 @@ export async function reviewTrip(req, res) {
 // GET /api/trips/:id/odometer-photo/:which   (start | end) – anyone who may view the trip
 export async function getOdometerPhoto(req, res) {
   await tripService.assertCanViewTrip(req.user, await tripService.getTripById(req.params.id), canViewAll(req.user));
-  sendAttachment(res, await tripService.getOdometerPhoto(req.params.id, req.params.which), ODOMETER_DIR);
+  await sendAttachment(res, await tripService.getOdometerPhoto(req.params.id, req.params.which), ODOMETER_DIR);
 }

@@ -39,7 +39,7 @@ export function attachmentHandlers({ Model, entityType, labelOf }) {
 
     async download(req, res) {
       const doc = await load(req.params.id);
-      sendAttachment(res, findAttachment(doc, req.params.attId), ATTACHMENT_DIR);
+      await sendAttachment(res, findAttachment(doc, req.params.attId), ATTACHMENT_DIR);
     },
 
     async remove(req, res) {
