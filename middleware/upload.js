@@ -1,24 +1,25 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import multer from 'multer';
 import AppError from '../utils/AppError.js';
+import { deleteFiles, saveFile, sha256Of } from '../services/fileStore.service.js';
 
 /*
  * Secure file uploads.
- *  - Stored under backend/storage (NOT the public /uploads folder);
- *    files are only served through authenticated, permission-checked routes.
+ *  - Stored in MongoDB (GridFS, see services/fileStore.service.js) – never in a public
+ *    folder; files are only served through authenticated, permission-checked routes.
  *  - Random file names (no user-controlled paths), allowed types only.
- *  - Every handler puts the accepted files on req.uploadedFiles (always an array).
+ *  - Every handler puts the accepted files on req.uploadedFiles (always an array);
+ *    each has `filename` (its stored name), `originalname`, `mimetype`, `size`, `sha256`.
+ *
+ * The *_DIR values are the old on-disk folders: they are only read as a fallback for
+ * files saved before uploads moved into the database.
  */
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const RECEIPT_DIR = path.join(__dirname, '..', 'storage', 'receipts');
 export const ATTACHMENT_DIR = path.join(__dirname, '..', 'storage', 'attachments');
 export const ODOMETER_DIR = path.join(__dirname, '..', 'storage', 'odometer');
-fs.mkdirSync(RECEIPT_DIR, { recursive: true });
-fs.mkdirSync(ODOMETER_DIR, { recursive: true });
-fs.mkdirSync(ATTACHMENT_DIR, { recursive: true });
 
 const IMAGES = { 'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp' };
 const PDF = { 'application/pdf': '.pdf' };
@@ -45,10 +46,7 @@ export const MAX_FILES_PER_UPLOAD = 10;
 // Builds a multer middleware that accepts several files from the given fields.
 function makeUpload({ dir, types, fields, maxMb, typeError }) {
   const handler = multer({
-    storage: multer.diskStorage({
-      destination: dir,
-      filename: (_req, file, cb) => cb(null, `${crypto.randomBytes(16).toString('hex')}${types[file.mimetype]}`),
-    }),
+    storage: multer.memoryStorage(), // saved to the database below
     limits: { fileSize: maxMb * 1024 * 1024, files: MAX_FILES_PER_UPLOAD },
     fileFilter: (_req, file, cb) => {
       if (types[file.mimetype]) cb(null, true);
@@ -68,25 +66,22 @@ function makeUpload({ dir, types, fields, maxMb, typeError }) {
         return next(new AppError(err.message || 'Upload failed.', 400));
       }
       req.uploadedFiles = files;
-      // Content fingerprint of each file (spots the same receipt uploaded twice)
-      Promise.all(files.map(async (f) => (f.sha256 = await hashFile(f.path))))
+      // Random stored name + content fingerprint (spots the same receipt uploaded twice), then into the database
+      Promise.all(
+        files.map(async (f) => {
+          f.filename = `${crypto.randomBytes(16).toString('hex')}${types[f.mimetype]}`;
+          f.sha256 = sha256Of(f.buffer);
+          await saveFile(f.filename, f.buffer, { mimeType: f.mimetype, originalName: f.originalname, sha256: f.sha256 });
+          f.buffer = undefined; // free the memory; the bytes are in the database now
+        }),
+      )
         .then(() => next())
-        .catch((hashErr) => {
+        .catch((saveErr) => {
           removeFiles(dir, files.map((f) => f.filename));
-          next(hashErr);
+          next(saveErr);
         });
     });
   };
-}
-
-export function hashFile(filePath) {
-  return new Promise((resolve, reject) => {
-    const hash = crypto.createHash('sha256');
-    fs.createReadStream(filePath)
-      .on('error', reject)
-      .on('data', (chunk) => hash.update(chunk))
-      .on('end', () => resolve(hash.digest('hex')));
-  });
 }
 
 // Expense receipts: "receipt" (single, original API) and/or "receipts" (several)
@@ -116,11 +111,12 @@ export const uploadOdometerPhoto = makeUpload({
   typeError: 'the odometer photo must be a JPG, PNG or WEBP image.',
 });
 
-export function removeFile(fileName, dir = RECEIPT_DIR) {
-  if (!fileName) return;
-  fs.promises.unlink(path.join(dir, path.basename(fileName))).catch(() => {});
+// Deletes stored uploads from the database (fire-and-forget, never throws).
+// `dir` is kept for the existing call sites; files live in the database now.
+export function removeFile(fileName) {
+  if (fileName) void deleteFiles([fileName]);
 }
 
-export function removeFiles(dir, fileNames = []) {
-  fileNames.forEach((f) => removeFile(f, dir));
+export function removeFiles(_dir, fileNames = []) {
+  void deleteFiles(fileNames);
 }

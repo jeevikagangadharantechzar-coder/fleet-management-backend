@@ -1,7 +1,7 @@
-import path from 'node:path';
 import AppError from '../utils/AppError.js';
 import { MAX_ATTACHMENTS, publicAttachments } from '../models/attachment.js';
 import { removeFiles } from '../middleware/upload.js';
+import { importOne, openFile } from './fileStore.service.js';
 
 /*
  * Shared attachment logic for any record with an `attachments` array
@@ -47,13 +47,20 @@ export async function removeAttachment(doc, attId, dir) {
 // Photos and PDFs open in the browser; anything else downloads.
 const INLINE = /^(image\/(jpeg|png|webp|gif)|application\/pdf)$/;
 
-export function sendAttachment(res, att, dir) {
+// Streams a stored file from the database. A file still on disk from an older
+// version is imported on first view. `_dir` is kept for the existing call sites.
+export async function sendAttachment(res, att, _dir) {
+  const missing = () => res.status(404).json({ success: false, message: 'File is missing on the server.' });
+  let file = await openFile(att.fileName);
+  if (!file && (await importOne(att).catch(() => false))) file = await openFile(att.fileName);
+  if (!file) return missing();
+
   const name = encodeURIComponent(att.originalName || 'file');
   res.setHeader('Content-Type', att.mimeType);
+  res.setHeader('Content-Length', file.length);
   res.setHeader('Content-Disposition', `${INLINE.test(att.mimeType) ? 'inline' : 'attachment'}; filename*=UTF-8''${name}`);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Cache-Control', 'private, max-age=300');
-  res.sendFile(path.join(dir, path.basename(att.fileName)), (err) => {
-    if (err && !res.headersSent) res.status(404).json({ success: false, message: 'File is missing on the server.' });
-  });
+  file.stream.on('error', () => (res.headersSent ? res.destroy() : missing()));
+  file.stream.pipe(res);
 }
